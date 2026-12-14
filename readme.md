@@ -62,3 +62,52 @@ La requête de contrôle affiche les colonnes `external_id`, `temperature_2m`, `
 ## Test de panne
 
 Test exécuté avec une URL locale invalide (`http://127.0.0.1:1/invalid-test-endpoint`) dans une copie en mémoire du module. Résultat : `ConnectionError` (connexion refusée) pendant `fetch()`. L’échec intervient avant `store()` et avant la connexion Oracle; aucune ligne n’a été insérée par ce test. L’URL du fichier de projet n’a pas été modifiée. Pour reprendre l’ingestion, relancer `python3 ingest_meteo.py`; les observations identiques seront comptées comme doublons.
+
+
+---
+
+# Partie 1 — Connecteur robuste (`data.gouv.fr`)
+
+## API paginée choisie
+
+Open-Meteo n'étant pas paginée, le connecteur robuste utilise l'API **data.gouv.fr** (`/api/1/datasets/`), qui expose une pagination via le champ JSON `next_page` (sans token obligatoire).
+
+## Architecture modulaire (`ingest/`)
+
+- `ingest/http.py` : `get_with_retry` (timeout, 5 tentatives max, backoff exponentiel avec jitter plafonné à 60 s, respect de `Retry-After`, retry sur erreurs réseau / 429 / 5xx, exception `HttpClientError` immédiate sur les autres 4xx).
+- `ingest/db.py` : connexion Oracle depuis `.env` et gestion de `checkpoints` (`get_checkpoint`, `save_checkpoint`, `reset_checkpoint`).
+- `ingest/store.py` : insertion idempotente en staging (`datagouv_raw`) avec hash SHA-256 et comptage `(insérées, doublons)`.
+- `ingest/datagouv.py` : assemblage des 3 modules, chargement de la configuration via `python-dotenv` (aucune valeur en dur), pagination complète, logs par page (URL, nombre d'objets, quota restant), commit + checkpoint après chaque page et reset en fin de parcours.
+
+## Configuration & Commandes
+
+Copier `.env.example` vers `.env` et renseigner les variables (`DB_USER`, `DB_PASSWORD`, `DB_DSN`, `API_SOURCE`, `API_START_URL`, `STAGING_TABLE`).
+
+```bash
+python3 -m pip install -r requirements.txt
+python3 -m ingest.datagouv
+```
+
+## Tests unitaires (sans réseau, sans base)
+
+```bash
+python3 -m pytest -q
+```
+
+Résultat observé : `7 passed` en ~0.16 s (pagination sur 2 pages, reprise sur checkpoint, 429 + `Retry-After` puis succès, 401 jamais réessayé, abandon après 5 tentatives sur 5xx et erreur réseau, comptage des doublons dans `store`).
+
+## Démonstration de reprise après panne (1.4)
+
+1. Exécuter `sql/003_init_datagouv_and_checkpoints.sql` dans SQL Developer (`oracle-free-staging`).
+2. Lancer `python3 -m ingest.datagouv` et couper le réseau au milieu de la pagination jusqu'à l'échec après les 5 tentatives.
+3. Relever le checkpoint dans Oracle :
+   ```sql
+   SELECT source, cursor_value, updated_at FROM checkpoints;
+   ```
+4. Reconnecter le réseau et relancer `python3 -m ingest.datagouv` : le connecteur repart exactement de la page enregistrée, termine la pagination et remet `checkpoints.cursor_value` à l'URL de départ.
+
+### Sortie 1 — Run interrompu par coupure réseau + contenu de `checkpoints`
+_(À coller après exécution avec votre base Oracle locale)_
+
+### Sortie 2 — Run de reprise + vérification du total de lignes
+_(À coller après exécution avec votre base Oracle locale)_
