@@ -156,7 +156,7 @@ def main() -> None:
         format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
     )
     config = load_config()
-    with get_connection() as conn:
+    with get_connection() as conn, requests.Session() as session:
         summary = ingest_datagouv(
             conn,
             source=config["source"],
@@ -165,6 +165,7 @@ def main() -> None:
             headers=config["headers"],
             timeout=config["timeout"],
             max_attempts=config["max_attempts"],
+            session=session,
         )
     logger.info(
         "run %s terminé : %d pages, %d objets (%d insérées, %d doublons)",

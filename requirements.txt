@@ -1,5 +1,8 @@
 oracledb
 requests
+psycopg[binary]
+boto3
+pyarrow
 python-dotenv
 pytest
 responses

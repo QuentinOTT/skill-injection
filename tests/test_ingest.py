@@ -51,12 +51,12 @@ class FakeCursor:
             )
             self._result = None
         elif normalized.startswith("SELECT CURSOR_VALUE FROM CHECKPOINTS"):
-            source = params[0]
-            value = self.conn.checkpoints.get(source)
+            connector = params[0]
+            value = self.conn.checkpoints.get(connector)
             self._result = (value,) if value is not None else None
         elif normalized.startswith("MERGE INTO CHECKPOINTS"):
-            source, cursor_value = params
-            self.conn.checkpoints[source] = cursor_value
+            connector, cursor_value = params
+            self.conn.checkpoints[connector] = cursor_value
             self.conn.checkpoint_history.append(cursor_value)
             self._result = None
         else:
@@ -284,3 +284,41 @@ def test_store_counts_duplicates() -> None:
     assert (inserted_2, duplicates_2) == (0, 3)
     assert len(conn.rows) == 2
     assert conn.commits == 2
+
+
+def test_validate_commande_rules() -> None:
+    """TP 3 Tâche 1 : vérifie que les règles de validation acceptent le valide et rejettent l'invalide."""
+    from ingest.validate import split_valid_and_rejected
+
+    items = [
+        {
+            "id": 1,
+            "client_id": 10,
+            "statut": "payee",
+            "montant": 49.90,
+            "updated_at": "2026-12-17T10:00:00+00:00",
+        },
+        {
+            "id": 2,
+            "client_id": 10,
+            "statut": "inconnu",
+            "montant": -5.0,
+            "updated_at": "date-invalide",
+        },
+        {
+            "id": 3,
+            "client_id": None,
+            "statut": "livree",
+            "montant": 20.0,
+            "updated_at": "2026-12-17T10:00:00+00:00",
+        },
+    ]
+
+    valid, rejected = split_valid_and_rejected(items)
+    assert len(valid) == 1
+    assert valid[0]["id"] == 1
+    assert len(rejected) == 2
+    assert "montant hors bornes" in rejected[0][1]
+    assert "statut interdit" in rejected[0][1]
+    assert "updated_at format ISO invalide" in rejected[0][1]
+    assert "champ obligatoire manquant: client_id" in rejected[1][1]
