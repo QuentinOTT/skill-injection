@@ -1,44 +1,30 @@
-"""Connecteur robuste data.gouv.fr assemblant http, store et db."""
-
-from __future__ import annotations
-
 import logging
 import os
 import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
 
 import requests
 from dotenv import load_dotenv
 
-from ingest.db import (
-    get_checkpoint,
-    get_connection,
-    reset_checkpoint,
-    save_checkpoint,
-)
+from ingest.db import connect, get_checkpoint, reset_checkpoint, save_checkpoint
 from ingest.http import get_with_retry
 from ingest.store import store_page
 
 logger = logging.getLogger(__name__)
 
-REQUIRED_API_VARS = ("API_SOURCE", "API_START_URL", "STAGING_TABLE")
 
-
-def load_config(env_path: Path | None = None) -> dict[str, Any]:
-    """Charge la configuration depuis .env via python-dotenv (aucune valeur en dur)."""
+def load_config(env_path=None):
     dotenv_file = env_path or Path(__file__).resolve().parent.parent / ".env"
     load_dotenv(dotenv_path=dotenv_file)
 
-    missing = [var for var in REQUIRED_API_VARS if not os.environ.get(var)]
+    required = ("API_SOURCE", "API_START_URL", "STAGING_TABLE")
+    missing = [v for v in required if not os.environ.get(v)]
     if missing:
-        raise ValueError(
-            f"Variables d'environnement API manquantes dans .env : {', '.join(missing)}"
-        )
+        raise ValueError(f"Variables manquantes dans .env : {', '.join(missing)}")
 
-    headers: dict[str, str] = {"Accept": "application/json"}
+    headers = {"Accept": "application/json"}
     token = os.environ.get("API_TOKEN", "").strip()
     if token:
         headers["X-API-KEY"] = token
@@ -53,42 +39,30 @@ def load_config(env_path: Path | None = None) -> dict[str, Any]:
     }
 
 
-def _extract_quota(response: requests.Response) -> str:
-    """Retourne le quota restant si l'API fournit un en-tête de rate-limit."""
-    for header in ("X-RateLimit-Remaining", "RateLimit-Remaining", "X-Quota-Remaining"):
-        value = response.headers.get(header)
-        if value is not None:
-            return value
+def _get_quota(response):
+    for h in ("X-RateLimit-Remaining", "RateLimit-Remaining", "X-Quota-Remaining"):
+        if response.headers.get(h) is not None:
+            return response.headers[h]
     return "N/A"
 
 
 def ingest_datagouv(
-    conn: Any,
-    *,
-    source: str,
-    start_url: str,
-    table: str,
-    headers: dict[str, str] | None = None,
-    timeout: float = 30.0,
-    max_attempts: int = 5,
-    run_id: str | None = None,
-    session: requests.Session | None = None,
-    sleep_fn: Callable[[float], None] = time.sleep,
-) -> dict[str, Any]:
-    """Parcourt toute la pagination data.gouv.fr, stocke et checkpointe chaque page."""
+    conn,
+    source,
+    start_url,
+    table,
+    headers=None,
+    timeout=30.0,
+    max_attempts=5,
+    run_id=None,
+    session=None,
+    sleep_fn=time.sleep,
+):
     if run_id is None:
-        run_id = (
-            f"{datetime.now(timezone.utc):%Y%m%dT%H%M%S}"
-            f"-{uuid.uuid4().hex[:8]}"
-        )
+        run_id = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%S}-{uuid.uuid4().hex[:8]}"
 
-    checkpoint = get_checkpoint(conn, source)
-    if checkpoint:
-        current_url: str | None = checkpoint
-        logger.info("Reprise depuis le checkpoint : %s", current_url)
-    else:
-        current_url = start_url
-        logger.info("Démarrage depuis l'URL initiale : %s", current_url)
+    current_url = get_checkpoint(conn, source) or start_url
+    logger.info("Depart pagination : %s", current_url)
 
     pages = 0
     total_items = 0
@@ -96,7 +70,7 @@ def ingest_datagouv(
     total_duplicates = 0
 
     while current_url:
-        response = get_with_retry(
+        resp = get_with_retry(
             current_url,
             headers=headers,
             timeout=timeout,
@@ -104,10 +78,10 @@ def ingest_datagouv(
             session=session,
             sleep_fn=sleep_fn,
         )
-        payload = response.json()
-        items = payload.get("data", [])
-        next_url = payload.get("next_page")
-        quota = _extract_quota(response)
+        data = resp.json()
+        items = data.get("data", [])
+        next_url = data.get("next_page")
+        quota = _get_quota(resp)
 
         inserted, duplicates = store_page(
             conn,
@@ -124,7 +98,7 @@ def ingest_datagouv(
         total_duplicates += duplicates
 
         logger.info(
-            "page=%d | url=%s | objets=%d | insérées=%d | doublons=%d | quota_restant=%s",
+            "page=%d url=%s objets=%d inserees=%d doublons=%d quota=%s",
             pages,
             current_url,
             len(items),
@@ -137,7 +111,6 @@ def ingest_datagouv(
             save_checkpoint(conn, source, next_url)
         else:
             reset_checkpoint(conn, source, start_url)
-            logger.info("Pagination terminée : checkpoint remis à %s", start_url)
 
         current_url = next_url
 
@@ -150,30 +123,27 @@ def ingest_datagouv(
     }
 
 
-def main() -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
-    )
-    config = load_config()
-    with get_connection() as conn, requests.Session() as session:
-        summary = ingest_datagouv(
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+    cfg = load_config()
+    with connect() as conn, requests.Session() as session:
+        res = ingest_datagouv(
             conn,
-            source=config["source"],
-            start_url=config["start_url"],
-            table=config["table"],
-            headers=config["headers"],
-            timeout=config["timeout"],
-            max_attempts=config["max_attempts"],
+            source=cfg["source"],
+            start_url=cfg["start_url"],
+            table=cfg["table"],
+            headers=cfg["headers"],
+            timeout=cfg["timeout"],
+            max_attempts=cfg["max_attempts"],
             session=session,
         )
     logger.info(
-        "run %s terminé : %d pages, %d objets (%d insérées, %d doublons)",
-        summary["run_id"],
-        summary["pages"],
-        summary["total_items"],
-        summary["total_inserted"],
-        summary["total_duplicates"],
+        "run %s : %d pages, %d objets (%d inserees, %d doublons)",
+        res["run_id"],
+        res["pages"],
+        res["total_items"],
+        res["total_inserted"],
+        res["total_duplicates"],
     )
 
 

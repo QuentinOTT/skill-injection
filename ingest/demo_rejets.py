@@ -1,7 +1,3 @@
-"""Démonstration de validation et rejet de fausses données (TP 3 Tâche 1)."""
-
-from __future__ import annotations
-
 import logging
 import uuid
 from datetime import datetime, timezone
@@ -9,13 +5,13 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from ingest.db import get_connection
+from ingest.db import connect
 from ingest.store import store_page
 from ingest.validate import split_valid_and_rejected, store_rejects
 
 logger = logging.getLogger(__name__)
 
-FAKE_BAD_COMMANDES = [
+TEST_BAD_ROWS = [
     {
         "id": 999001,
         "client_id": 12,
@@ -51,16 +47,13 @@ FAKE_BAD_COMMANDES = [
 ]
 
 
-def main() -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
-    )
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
     load_dotenv(dotenv_path=Path(__file__).resolve().parent.parent / ".env")
     run_id = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%S}-{uuid.uuid4().hex[:8]}"
 
-    valid, rejected = split_valid_and_rejected(FAKE_BAD_COMMANDES)
-    with get_connection() as conn:
+    valid, rejected = split_valid_and_rejected(TEST_BAD_ROWS)
+    with connect() as conn:
         inserted, duplicates = store_page(
             conn,
             table="commandes_raw",
@@ -69,27 +62,16 @@ def main() -> None:
             items=valid,
             run_id=run_id,
         )
-        rejected_count = store_rejects(
-            conn,
-            source="demo_rejets",
-            run_id=run_id,
-            rejected_items=rejected,
-        )
+        rejected_count = store_rejects(conn, "demo_rejets", run_id, rejected)
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT external_id, reason FROM commandes_rejets WHERE run_id = :1 ORDER BY id",
                 [run_id],
             )
             for ext_id, reason in cur.fetchall():
-                logger.info("REJET id=%s | raison=%s", ext_id, reason)
+                logger.info("rejet id=%s : %s", ext_id, reason)
 
-    logger.info(
-        "demo_rejets %s : %d insérées en staging, %d doublons, %d rejetées dans commandes_rejets",
-        run_id,
-        inserted,
-        duplicates,
-        rejected_count,
-    )
+    logger.info("run %s : %d inserees, %d doublons, %d rejetees", run_id, inserted, duplicates, rejected_count)
 
 
 if __name__ == "__main__":

@@ -1,18 +1,13 @@
-"""Transformation staging.commandes_raw -> integration.commandes (TP 3 Tâche 2)."""
-
-from __future__ import annotations
-
 import logging
 from pathlib import Path
-from typing import Any
 
 from dotenv import load_dotenv
 
-from ingest.db import get_connection
+from ingest.db import connect
 
 logger = logging.getLogger(__name__)
 
-MERGE_INTEGRATION_SQL = """
+MERGE_SQL = """
 MERGE INTO commandes t
 USING (
     SELECT commande_id, client_id, statut, montant, created_at, updated_at, payload_hash
@@ -56,10 +51,9 @@ WHEN NOT MATCHED THEN
 """
 
 
-def run_transform_integration(conn: Any) -> dict[str, int]:
-    """Exécute le MERGE idempotent vers integration.commandes et retourne les compteurs."""
+def run_transform_integration(conn):
     with conn.cursor() as cur:
-        cur.execute(MERGE_INTEGRATION_SQL)
+        cur.execute(MERGE_SQL)
         changed = cur.rowcount
         cur.execute("SELECT COUNT(*) FROM commandes")
         total = int(cur.fetchone()[0])
@@ -67,22 +61,12 @@ def run_transform_integration(conn: Any) -> dict[str, int]:
     return {"changed": changed, "total": total}
 
 
-def main() -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
-    )
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
     load_dotenv(dotenv_path=Path(__file__).resolve().parent.parent / ".env")
-    with get_connection(
-        user_var="DB_INTEGRATION_USER",
-        password_var="DB_INTEGRATION_PASSWORD",
-    ) as conn:
+    with connect(user_var="DB_INTEGRATION_USER", password_var="DB_INTEGRATION_PASSWORD") as conn:
         res = run_transform_integration(conn)
-    logger.info(
-        "integration.commandes : %d lignes insérées/mises à jour (total=%d)",
-        res["changed"],
-        res["total"],
-    )
+    logger.info("integration.commandes : %d modifiees (total=%d)", res["changed"], res["total"])
 
 
 if __name__ == "__main__":

@@ -1,18 +1,13 @@
-"""Transformation integration.commandes -> mart.ventes_jour (TP 3 Tâche 3)."""
-
-from __future__ import annotations
-
 import logging
 from pathlib import Path
-from typing import Any
 
 from dotenv import load_dotenv
 
-from ingest.db import get_connection
+from ingest.db import connect
 
 logger = logging.getLogger(__name__)
 
-MERGE_MART_SQL = """
+MERGE_SQL = """
 MERGE INTO ventes_jour t
 USING (
     SELECT
@@ -43,34 +38,23 @@ WHEN NOT MATCHED THEN
 """
 
 
-def run_transform_mart(conn: Any) -> dict[str, int]:
-    """Exécute le MERGE idempotent vers mart.ventes_jour et retourne les compteurs."""
+def run_transform_mart(conn):
     with conn.cursor() as cur:
-        cur.execute(MERGE_MART_SQL)
+        cur.execute(MERGE_SQL)
         changed = cur.rowcount
         cur.execute("SELECT COUNT(*), COALESCE(SUM(nb_lignes_source), 0) FROM ventes_jour")
         days, source_rows = cur.fetchone()
     conn.commit()
-    return {
-        "changed": changed,
-        "days": int(days),
-        "source_rows": int(source_rows),
-    }
+    return {"changed": changed, "days": int(days), "source_rows": int(source_rows)}
 
 
-def main() -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
-    )
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
     load_dotenv(dotenv_path=Path(__file__).resolve().parent.parent / ".env")
-    with get_connection(
-        user_var="DB_MART_USER",
-        password_var="DB_MART_PASSWORD",
-    ) as conn:
+    with connect(user_var="DB_MART_USER", password_var="DB_MART_PASSWORD") as conn:
         res = run_transform_mart(conn)
     logger.info(
-        "mart.ventes_jour : %d jours insérés/mis à jour (total_jours=%d, lignes_source=%d)",
+        "mart.ventes_jour : %d jours modifies (total=%d jours, %d lignes source)",
         res["changed"],
         res["days"],
         res["source_rows"],

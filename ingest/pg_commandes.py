@@ -1,46 +1,37 @@
-"""Connecteur incrémental PostgreSQL -> Oracle staging.commandes_raw (TP 2 Partie 2)."""
-
-from __future__ import annotations
-
 import logging
 import os
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 import psycopg
 from dotenv import load_dotenv
 
-from ingest.db import get_checkpoint, get_connection, save_checkpoint
+from ingest.db import connect, get_checkpoint, save_checkpoint
 from ingest.store import store_page
 from ingest.validate import split_valid_and_rejected, store_rejects
 
 logger = logging.getLogger(__name__)
 
-CONNECTOR_NAME = "pg_commandes"
-STAGING_TABLE = "commandes_raw"
-ENDPOINT_LABEL = "postgresql://shop/commandes"
-EPOCH_WATERMARK = "1970-01-01T00:00:00+00:00"
+CONNECTOR = "pg_commandes"
+TABLE = "commandes_raw"
+ENDPOINT = "postgresql://shop/commandes"
+DEFAULT_WATERMARK = "1970-01-01T00:00:00+00:00"
 
 
-def load_pg_config(env_path: Path | None = None) -> dict[str, Any]:
-    """Charge la configuration PostgreSQL depuis .env."""
+def load_pg_config(env_path=None):
     dotenv_file = env_path or Path(__file__).resolve().parent.parent / ".env"
     load_dotenv(dotenv_path=dotenv_file)
-
     pg_dsn = os.environ.get("PG_DSN", "").strip()
     if not pg_dsn:
-        raise ValueError("Variable d'environnement PG_DSN manquante dans .env")
-
+        raise ValueError("PG_DSN manquant dans .env")
     return {
         "pg_dsn": pg_dsn,
         "batch_size": int(os.environ.get("PG_BATCH_SIZE", "500")),
     }
 
 
-def _row_to_item(row: tuple[Any, ...]) -> dict[str, Any]:
-    """Convertit un tuple PostgreSQL en dictionnaire JSON-sérialisable."""
+def _row_to_item(row):
     cmd_id, client_id, statut, montant, created_at, updated_at = row
     return {
         "id": int(cmd_id),
@@ -52,23 +43,12 @@ def _row_to_item(row: tuple[Any, ...]) -> dict[str, Any]:
     }
 
 
-def extract_commandes(
-    pg_conn: Any,
-    oracle_conn: Any,
-    *,
-    batch_size: int = 500,
-    run_id: str | None = None,
-    validate: bool = True,
-) -> dict[str, Any]:
-    """Extrait incrémentalement shop.commandes par watermark (updated_at, id) vers staging."""
+def extract_commandes(pg_conn, oracle_conn, batch_size=500, run_id=None, validate=True):
     if run_id is None:
-        run_id = (
-            f"{datetime.now(timezone.utc):%Y%m%dT%H%M%S}"
-            f"-{uuid.uuid4().hex[:8]}"
-        )
+        run_id = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%S}-{uuid.uuid4().hex[:8]}"
 
-    watermark = get_checkpoint(oracle_conn, CONNECTOR_NAME) or EPOCH_WATERMARK
-    logger.info("Démarrage extraction incrémentale %s | watermark=%s", CONNECTOR_NAME, watermark)
+    watermark = get_checkpoint(oracle_conn, CONNECTOR) or DEFAULT_WATERMARK
+    logger.info("Demarrage %s (watermark=%s)", CONNECTOR, watermark)
 
     sql = (
         "SELECT id, client_id, statut, montant, created_at, updated_at "
@@ -85,15 +65,15 @@ def extract_commandes(
     total_rejected = 0
 
     while True:
-        with pg_conn.cursor() as pg_cur:
-            pg_cur.execute(sql, (watermark, batch_size))
-            rows = pg_cur.fetchall()
+        with pg_conn.cursor() as cur:
+            cur.execute(sql, (watermark, batch_size))
+            rows = cur.fetchall()
 
         if not rows:
             break
 
-        items = [_row_to_item(row) for row in rows]
-        last_updated_at = items[-1]["updated_at"]
+        items = [_row_to_item(r) for r in rows]
+        last_updated = items[-1]["updated_at"]
 
         if validate:
             valid_items, rejected_items = split_valid_and_rejected(items)
@@ -102,25 +82,19 @@ def extract_commandes(
 
         inserted, duplicates = store_page(
             oracle_conn,
-            table=STAGING_TABLE,
-            source=CONNECTOR_NAME,
-            endpoint=ENDPOINT_LABEL,
+            table=TABLE,
+            source=CONNECTOR,
+            endpoint=ENDPOINT,
             items=valid_items,
             run_id=run_id,
         )
 
         rejected_count = 0
         if rejected_items:
-            rejected_count = store_rejects(
-                oracle_conn,
-                source=CONNECTOR_NAME,
-                run_id=run_id,
-                rejected_items=rejected_items,
-            )
+            rejected_count = store_rejects(oracle_conn, CONNECTOR, run_id, rejected_items)
 
-        # Checkpoint écrit APRÈS le commit des données du lot
-        save_checkpoint(oracle_conn, CONNECTOR_NAME, last_updated_at)
-        watermark = last_updated_at
+        save_checkpoint(oracle_conn, CONNECTOR, last_updated)
+        watermark = last_updated
 
         batches += 1
         total_read += len(items)
@@ -129,7 +103,7 @@ def extract_commandes(
         total_rejected += rejected_count
 
         logger.info(
-            "lot=%d | lues=%d | insérées=%d | doublons=%d | rejetées=%d | watermark=%s",
+            "lot=%d lues=%d inserees=%d doublons=%d rejetees=%d watermark=%s",
             batches,
             len(items),
             inserted,
@@ -152,27 +126,18 @@ def extract_commandes(
     }
 
 
-def main() -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
-    )
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
     cfg = load_pg_config()
-    with psycopg.connect(cfg["pg_dsn"]) as pg_conn, get_connection() as oracle_conn:
-        summary = extract_commandes(
-            pg_conn,
-            oracle_conn,
-            batch_size=cfg["batch_size"],
-        )
-
+    with psycopg.connect(cfg["pg_dsn"]) as pg_conn, connect() as oracle_conn:
+        res = extract_commandes(pg_conn, oracle_conn, batch_size=cfg["batch_size"])
     logger.info(
-        "run %s terminé : %d lues, %d insérées, %d doublons, %d rejetées (watermark=%s)",
-        summary["run_id"],
-        summary["total_read"],
-        summary["total_inserted"],
-        summary["total_duplicates"],
-        summary["total_rejected"],
-        summary["watermark"],
+        "run %s : %d lues, %d inserees, %d doublons, %d rejetees",
+        res["run_id"],
+        res["total_read"],
+        res["total_inserted"],
+        res["total_duplicates"],
+        res["total_rejected"],
     )
 
 

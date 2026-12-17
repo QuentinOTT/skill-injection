@@ -1,28 +1,12 @@
-"""Connexion Oracle et gestion de la table checkpoints."""
-
-from __future__ import annotations
-
 import os
-from typing import Any
 
 import oracledb
 
-REQUIRED_DB_VARS = ("DB_USER", "DB_PASSWORD", "DB_DSN")
 
-
-def get_db_config(
-    *,
-    user_var: str = "DB_USER",
-    password_var: str = "DB_PASSWORD",
-    dsn_var: str = "DB_DSN",
-) -> dict[str, str]:
-    """Lit la configuration Oracle depuis l'environnement (.env), sans valeur en dur."""
-    required = (user_var, password_var, dsn_var)
-    missing = [var for var in required if not os.environ.get(var)]
+def get_db_config(user_var="DB_USER", password_var="DB_PASSWORD", dsn_var="DB_DSN"):
+    missing = [v for v in (user_var, password_var, dsn_var) if not os.environ.get(v)]
     if missing:
-        raise ValueError(
-            f"Variables d'environnement Oracle manquantes : {', '.join(missing)}"
-        )
+        raise ValueError(f"Variables Oracle manquantes : {', '.join(missing)}")
     return {
         "user": os.environ[user_var],
         "password": os.environ[password_var],
@@ -30,35 +14,26 @@ def get_db_config(
     }
 
 
-def get_connection(
-    *,
-    user_var: str = "DB_USER",
-    password_var: str = "DB_PASSWORD",
-    dsn_var: str = "DB_DSN",
-) -> oracledb.Connection:
-    """Ouvre une connexion Oracle à partir de la configuration d'environnement."""
+def connect(user_var="DB_USER", password_var="DB_PASSWORD", dsn_var="DB_DSN"):
     return oracledb.connect(
         **get_db_config(user_var=user_var, password_var=password_var, dsn_var=dsn_var)
     )
 
 
-# Alias attendu par les vérifications de la Séance 4 (Airflow)
-connect = get_connection
+get_connection = connect
 
 
-def get_checkpoint(conn: Any, connector: str) -> str | None:
-    """Retourne la valeur de cursor_value enregistrée pour un connecteur, ou None."""
+def get_checkpoint(conn, connector):
     sql = "SELECT cursor_value FROM checkpoints WHERE connector = :1"
-    with conn.cursor() as cursor:
-        cursor.execute(sql, [connector])
-        row = cursor.fetchone()
+    with conn.cursor() as cur:
+        cur.execute(sql, [connector])
+        row = cur.fetchone()
     if not row or not row[0]:
         return None
     return str(row[0])
 
 
-def save_checkpoint(conn: Any, connector: str, cursor_value: str) -> None:
-    """Enregistre ou met à jour le checkpoint d'un connecteur et commite."""
+def save_checkpoint(conn, connector, cursor_value):
     sql = (
         "MERGE INTO checkpoints c "
         "USING (SELECT :1 AS connector, :2 AS cursor_value FROM dual) s "
@@ -69,15 +44,10 @@ def save_checkpoint(conn: Any, connector: str, cursor_value: str) -> None:
         "  INSERT (connector, cursor_value, updated_at) "
         "  VALUES (s.connector, s.cursor_value, SYSTIMESTAMP)"
     )
-    with conn.cursor() as cursor:
-        cursor.execute(sql, [connector, cursor_value])
+    with conn.cursor() as cur:
+        cur.execute(sql, [connector, cursor_value])
     conn.commit()
 
 
-# Alias compatible avec la terminologie du cours
-set_checkpoint = save_checkpoint
-
-
-def reset_checkpoint(conn: Any, connector: str, start_url: str) -> None:
-    """Remet le checkpoint au début (start_url) en fin de pagination complète."""
+def reset_checkpoint(conn, connector, start_url):
     save_checkpoint(conn, connector, start_url)
